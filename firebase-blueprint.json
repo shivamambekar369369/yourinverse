@@ -1,0 +1,136 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Authenticated student or admin profile in UR INVERSE with persisted semester and theme preferences.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "minLength": 4,
+          "maxLength": 120
+        },
+        "name": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 60
+        },
+        "activeSem": {
+          "type": "integer",
+          "description": "Active semester between 1 and 8."
+        },
+        "activeTheme": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 48
+        },
+        "role": {
+          "type": "string",
+          "enum": ["student", "admin"]
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["uid", "email", "name", "activeSem", "activeTheme", "role", "createdAt", "updatedAt"]
+    },
+    "AdminRole": {
+      "title": "AdminRole",
+      "description": "Explicit admin allowlist entry granting background CMS write privileges.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "minLength": 4,
+          "maxLength": 120
+        },
+        "grantedBy": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["uid", "email", "grantedBy", "createdAt"]
+    },
+    "CmsSection": {
+      "title": "CmsSection",
+      "description": "CMS override document storing public non-PII configuration or portal lists for a UR INVERSE section.",
+      "type": "object",
+      "properties": {
+        "sectionKey": {
+          "type": "string",
+          "enum": [
+            "siteSettings",
+            "urPortals",
+            "upcomingProjects",
+            "subjects",
+            "subjectUnits",
+            "materials",
+            "faculty",
+            "clubs",
+            "timetables",
+            "examSchedule",
+            "broadcasts",
+            "facultyAnnouncements",
+            "clubAnnouncements",
+            "scholarships",
+            "hostelFees",
+            "placements",
+            "quickLinks"
+          ]
+        },
+        "data": {
+          "type": "object",
+          "description": "Native Firestore Map or Array payload for the CMS section."
+        },
+        "updatedByUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["sectionKey", "data", "updatedByUid", "updatedAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Private user account documents indexed by Firebase Auth UID."
+    },
+    "/admins/{adminId}": {
+      "schema": { "$ref": "#/entities/AdminRole" },
+      "description": "RBAC admin registry documents verified in security rules."
+    },
+    "/cmsSections/{sectionKey}": {
+      "schema": { "$ref": "#/entities/CmsSection" },
+      "description": "Admin-managed live website section overrides read across deployments."
+    }
+  }
+}
