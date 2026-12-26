@@ -40,7 +40,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
 }) => {
   const { content } = useContent();
   const { handlePortalLinkClick } = usePortalTransition();
-  const { urPortals, upcomingProjects } = content;
+  const { urPortals, upcomingProjects, siteSettings } = content;
 
   if (!isOpenMobile) return null;
 
@@ -65,8 +65,8 @@ export const Sidebar: React.FC<SidebarProps> = ({
           >
             <Orbit className="w-5 h-5 glow-icon-violet" />
             <span className="font-display text-base font-bold">
-              <span className="glow-text-white">UR</span>{' '}
-              <span className="glow-text-violet">INVERSE</span>
+              <span className="glow-text-white">{siteSettings.brandPrefix}</span>{' '}
+              <span className="glow-text-violet">{siteSettings.brandAccent}</span>
             </span>
           </button>
           <button

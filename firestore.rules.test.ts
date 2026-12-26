@@ -31,7 +31,11 @@ const ALLOWED_CMS_SECTIONS = new Set([
   'quickLinks',
 ]);
 
-const PRIMARY_ADMIN_EMAIL = 'shivam.ambekar.001@gmail.com';
+const PRIMARY_ADMIN_EMAILS = new Set([
+  'shivam.ambekar.001@gmail.com',
+  'shivam.ambekar.003@gmail.com',
+]);
+const PRIMARY_ADMIN_EMAIL = 'shivam.ambekar.003@gmail.com';
 const REQUEST_TIME = 'SERVER_TIME_1';
 
 interface MockAuth {
@@ -46,7 +50,7 @@ function isValidId(id: string): boolean {
 
 function isAdmin(auth: MockAuth | null, adminIds: Set<string>): boolean {
   if (!auth || !auth.emailVerified) return false;
-  return auth.email === PRIMARY_ADMIN_EMAIL || adminIds.has(auth.uid);
+  return PRIMARY_ADMIN_EMAILS.has(auth.email) || adminIds.has(auth.uid);
 }
 
 function hasExactKeys(data: Record<string, unknown>, required: string[], allowed: string[]): boolean {
@@ -168,6 +172,7 @@ test('firestore.rules covers every collection declared in firebase-blueprint.jso
   assert.match(rulesSource, /match \/cmsSections\/\{sectionKey\}/);
   assert.match(rulesSource, /match \/test\/connection/);
   assert.match(rulesSource, /request\.auth\.token\.email_verified == true/);
+  assert.match(rulesSource, /shivam\.ambekar\.003@gmail\.com/);
 });
 
 test('Dirty Dozen security assertions return denied for spoofing, escalation, shadow fields, and invalid keys', () => {
@@ -256,6 +261,16 @@ test('Dirty Dozen security assertions return denied for spoofing, escalation, sh
       sectionKey: 'urPortals',
       data: [],
       updatedByUid: realAdmin.uid,
+      updatedAt: REQUEST_TIME,
+    }, admins),
+    true
+  );
+  const legacyAdmin: MockAuth = { uid: 'admin0', email: 'shivam.ambekar.001@gmail.com', emailVerified: true };
+  assert.equal(
+    simulateCmsWrite(legacyAdmin, 'siteSettings', {
+      sectionKey: 'siteSettings',
+      data: {},
+      updatedByUid: legacyAdmin.uid,
       updatedAt: REQUEST_TIME,
     }, admins),
     true

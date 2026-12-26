@@ -3,11 +3,14 @@ import assert from 'node:assert/strict';
 import { GRID_EMPIRES, HIDDEN_BETA_PORTALS } from '../data/database.ts';
 import {
   ALLOWED_CMS_SECTIONS,
+  MAX_FIRESTORE_SECTION_BYTES,
   decodeCmsSectionFromFirestore,
   encodeCmsSectionForFirestore,
+  estimateCmsPayloadBytes,
   getDefaultCmsContent,
   mergeCmsContent,
   sanitizeHttpUrl,
+  validateCmsSectionUrls,
 } from './cmsContent.ts';
 
 describe('cmsContent pure utilities', () => {
@@ -115,5 +118,21 @@ describe('cmsContent pure utilities', () => {
     const decodedScholarships = decodeCmsSectionFromFirestore('scholarships', encodedScholarships);
     assert.deepEqual(decodedScholarships, baseline.scholarships);
   });
-});
 
+  it('validates nested URL fields and keeps all encoded default sections within Firestore limits', () => {
+    assert.equal(validateCmsSectionUrls({ url: 'https://example.com' }), true);
+    assert.equal(validateCmsSectionUrls({ url: '#section' }), true);
+    assert.equal(validateCmsSectionUrls({ whatsappUrl: 'javascript:alert(1)' }), false);
+    assert.equal(
+      validateCmsSectionUrls([{ logo_url: 'data:text/html,<svg onload=alert(1)>' }]),
+      false
+    );
+
+    const baseline = getDefaultCmsContent();
+    for (const key of ALLOWED_CMS_SECTIONS) {
+      const k = key as keyof typeof baseline;
+      const encoded = encodeCmsSectionForFirestore(k, baseline[k]);
+      assert.ok(estimateCmsPayloadBytes(encoded) < MAX_FIRESTORE_SECTION_BYTES, `${key} fits limit`);
+    }
+  });
+});

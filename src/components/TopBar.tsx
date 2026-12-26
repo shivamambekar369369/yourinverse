@@ -45,7 +45,7 @@ export const TopBar: React.FC<TopBarProps> = ({
 }) => {
   const { content } = useContent();
   const { handlePortalLinkClick } = usePortalTransition();
-  const { urPortals, upcomingProjects } = content;
+  const { urPortals, upcomingProjects, siteSettings } = content;
   const [isMultiverseOpen, setIsMultiverseOpen] = useState(false);
   const menuWrapperRef = useRef<HTMLDivElement | null>(null);
 
@@ -113,8 +113,8 @@ export const TopBar: React.FC<TopBarProps> = ({
         >
           <Orbit className="w-5 h-5 glow-icon-violet shrink-0" />
           <span className="font-display text-xs sm:text-base font-bold tracking-tight whitespace-nowrap">
-            <span className="glow-text-white">UR</span>{' '}
-            <span className="hidden sm:inline glow-text-violet">INVERSE</span>
+            <span className="glow-text-white">{siteSettings.brandPrefix}</span>{' '}
+            <span className="hidden sm:inline glow-text-violet">{siteSettings.brandAccent}</span>
           </span>
         </button>
       </div>
@@ -134,7 +134,7 @@ export const TopBar: React.FC<TopBarProps> = ({
           }}
         >
           <Layers className="w-3.5 h-3.5 sm:w-4 sm:h-4 glow-icon-violet shrink-0" />
-          <span className="glow-text-white">UR MULTIVERSE</span>
+          <span className="glow-text-white">{siteSettings.portalSubtitle}</span>
           <ChevronDown
             className={`w-3.5 h-3.5 glow-icon-violet shrink-0 transition-transform ${isMultiverseOpen ? 'rotate-180' : ''}`}
           />

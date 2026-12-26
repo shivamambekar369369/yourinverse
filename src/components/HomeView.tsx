@@ -209,7 +209,7 @@ export const HomeView: React.FC<HomeViewProps> = ({
                     : undefined
                 }
               >
-                UR INVERSE
+                {siteSettings.brandPrefix} {siteSettings.brandAccent}
               </span>
               {activeUniverseTheme === 'gta-vi' && <GtaViceEmblemSVG className="w-14 h-10 shrink-0" />}
             </h1>

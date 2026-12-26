@@ -274,3 +274,40 @@ export function decodeCmsSectionFromFirestore<K extends keyof CmsContent>(
   return raw as CmsContent[K];
 }
 
+export const MAX_FIRESTORE_SECTION_BYTES = 950_000;
+
+export function estimateCmsPayloadBytes(encoded: unknown): number {
+  const json = JSON.stringify(encoded);
+  if (typeof TextEncoder !== 'undefined') {
+    return new TextEncoder().encode(json).length;
+  }
+  return json.length;
+}
+
+const CMS_URL_FIELD_KEYS = new Set(['url', 'form_url', 'irins_url', 'logo_url', 'whatsappUrl']);
+
+export function validateCmsSectionUrls(node: unknown, depth = 0): boolean {
+  if (depth > 12 || node == null) return true;
+  if (Array.isArray(node)) {
+    return node.every((item) => validateCmsSectionUrls(item, depth + 1));
+  }
+  if (typeof node === 'object') {
+    for (const [key, value] of Object.entries(node as Record<string, unknown>)) {
+      if (CMS_URL_FIELD_KEYS.has(key) && typeof value === 'string' && value.trim().length > 0) {
+        const trimmed = value.trim();
+        if (!trimmed.startsWith('#')) {
+          try {
+            const parsed = new URL(trimmed);
+            if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+              return false;
+            }
+          } catch {
+            return false;
+          }
+        }
+      }
+      if (!validateCmsSectionUrls(value, depth + 1)) return false;
+    }
+  }
+  return true;
+}

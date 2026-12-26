@@ -38,7 +38,8 @@ const VIEW_LABELS: Record<ViewId, string> = {
 };
 
 function AppShell() {
-  const { isAdminAuthenticated } = useContent();
+  const { isAdminAuthenticated, content } = useContent();
+  const { siteSettings } = content;
   const { activePortal } = usePortalTransition();
 
   const [showSplash, setShowSplash] = useState<boolean>(() =>
@@ -270,7 +271,9 @@ function AppShell() {
               <div className="flex items-center gap-2">
                 <Orbit className="w-4 h-4 glow-icon-violet shrink-0" />
                 <p className="font-display text-sm sm:text-base font-bold">
-                  <span className="glow-text-violet">UR INVERSE</span>{' '}
+                  <span className="glow-text-violet">
+                    {siteSettings.brandPrefix} {siteSettings.brandAccent}
+                  </span>{' '}
                   <span className="text-neutral-300 font-normal">comes under one platform named</span>{' '}
                   <span className="glow-text-white">The GRID</span>
                 </p>

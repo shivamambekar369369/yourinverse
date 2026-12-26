@@ -3,7 +3,7 @@
 ## Data Invariants
 1. A `/users/{userId}` document belongs strictly to `request.auth.uid == userId`, must carry a verified email (`email_verified == true`), and users cannot self-assign `role: 'admin'`.
 2. User PII (`email`, `name`) is readable only by the owning user or an admin (`isAdmin()`). Blanket `list` on `/users` is restricted to admins only.
-3. `/admins/{adminId}` can only be created, updated, listed, or deleted by existing verified admins (bootstrapped primary admin `shivam.ambekar.001@gmail.com` with `email_verified == true` or existing `/admins/{uid}`).
+3. `/admins/{adminId}` can only be created, updated, listed, or deleted by existing verified admins (bootstrapped primary admins `shivam.ambekar.001@gmail.com` and `shivam.ambekar.003@gmail.com` with `email_verified == true` or existing `/admins/{uid}`).
 4. `/cmsSections/{sectionKey}` contains non-PII website configuration/directory overrides, requires `sectionKey` to match the 17 allowlisted CMS keys, and permits `create`/`update`/`delete` solely by `isAdmin()` with `updatedAt == request.time`.
 5. Every `create` and `update` enforces `keys().hasAll(...)` + `keys().hasOnly(...)` and `affectedKeys().hasOnly(...)` on user updates to prevent shadow/ghost field injection.
 

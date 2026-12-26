@@ -11,7 +11,18 @@ export const auth = getAuth(app);
 export const googleProvider = new GoogleAuthProvider();
 googleProvider.setCustomParameters({ prompt: 'select_account' });
 
-export const PRIMARY_ADMIN_EMAIL = 'shivam.ambekar.001@gmail.com';
+export const PRIMARY_ADMIN_EMAILS = [
+  'shivam.ambekar.001@gmail.com',
+  'shivam.ambekar.003@gmail.com',
+] as const;
+export const PRIMARY_ADMIN_EMAIL = PRIMARY_ADMIN_EMAILS[1];
+
+export function isPrimaryAdminEmail(email: string | null | undefined): boolean {
+  if (!email) return false;
+  const normalized = email.trim().toLowerCase();
+  return PRIMARY_ADMIN_EMAILS.some((allowed) => allowed === normalized);
+}
+
 export const FIREBASE_PROJECT_ID = firebaseConfig.projectId;
 export const FIREBASE_DATABASE_ID = firebaseConfig.firestoreDatabaseId;
 

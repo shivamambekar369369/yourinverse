@@ -5,12 +5,15 @@ import {
   Building2,
   Calendar,
   CheckCircle2,
+  Cloud,
+  CloudOff,
   Eye,
   EyeOff,
   FileText,
   Globe,
   KeyRound,
   Lock,
+  LogOut,
   Megaphone,
   Plus,
   RotateCcw,
@@ -89,8 +92,16 @@ export const AdminPanelView: React.FC = () => {
   const {
     content,
     overrides,
+    firestoreOverrideCount,
     isAdminAuthenticated,
     adminStatus,
+    isCloudSyncLive,
+    firebaseAdminEmail,
+    firebaseAdminSignedIn,
+    isFirebaseAdmin,
+    firebaseAuthChecking,
+    connectFirebaseAdmin,
+    disconnectFirebaseAdmin,
     refreshAdminStatus,
     adminSetup,
     adminLogin,
@@ -104,9 +115,10 @@ export const AdminPanelView: React.FC = () => {
   const [showPassword, setShowPassword] = useState(false);
   const [authLoading, setAuthLoading] = useState(false);
   const [authError, setAuthError] = useState<string | null>(null);
+  const [cloudConnecting, setCloudConnecting] = useState(false);
 
   const [activeTab, setActiveTab] = useState<AdminTabId>('site');
-  const [statusMsg, setStatusMsg] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null);
+  const [statusMsg, setStatusMsg] = useState<{ kind: 'ok' | 'warn' | 'err'; text: string } | null>(null);
   const [savingKey, setSavingKey] = useState<string | null>(null);
 
   // Editable drafts synced from live content
@@ -198,6 +210,43 @@ export const AdminPanelView: React.FC = () => {
     }
   };
 
+  const handleConnectCloud = async () => {
+    setCloudConnecting(true);
+    setStatusMsg(null);
+    try {
+      await connectFirebaseAdmin();
+      setStatusMsg({
+        kind: 'ok',
+        text: 'Global Live Publishing connected. Every Save now updates the website for all visitors in real time.',
+      });
+    } catch (err: unknown) {
+      setStatusMsg({
+        kind: 'err',
+        text: formatAdminError(err, 'Could not connect admin Google account.'),
+      });
+    } finally {
+      setCloudConnecting(false);
+    }
+  };
+
+  const handleDisconnectCloud = async () => {
+    setCloudConnecting(true);
+    try {
+      await disconnectFirebaseAdmin();
+      setStatusMsg({
+        kind: 'warn',
+        text: 'Disconnected from Global Live Publishing. Edits will save locally until you reconnect.',
+      });
+    } catch (err: unknown) {
+      setStatusMsg({
+        kind: 'err',
+        text: formatAdminError(err, 'Could not sign out of Google account.'),
+      });
+    } finally {
+      setCloudConnecting(false);
+    }
+  };
+
   const runSave = async <K extends CmsSectionKey>(
     section: K,
     data: typeof content[K],
@@ -206,8 +255,18 @@ export const AdminPanelView: React.FC = () => {
     setSavingKey(section);
     setStatusMsg(null);
     try {
-      await saveSection(section, data);
-      setStatusMsg({ kind: 'ok', text: `${label} saved and synced live.` });
+      const result = await saveSection(section, data);
+      if (result.scope === 'global') {
+        setStatusMsg({
+          kind: 'ok',
+          text: `${label} saved and published live to all visitors.`,
+        });
+      } else {
+        setStatusMsg({
+          kind: 'warn',
+          text: `${label} saved locally only. Connect your admin Google account above to publish it live to all visitors.`,
+        });
+      }
     } catch (err: unknown) {
       setStatusMsg({
         kind: 'err',
@@ -222,8 +281,18 @@ export const AdminPanelView: React.FC = () => {
     setSavingKey(section || 'all');
     setStatusMsg(null);
     try {
-      await resetSection(section);
-      setStatusMsg({ kind: 'ok', text: `${label} restored to default values.` });
+      const result = await resetSection(section);
+      if (result.scope === 'global') {
+        setStatusMsg({
+          kind: 'ok',
+          text: `${label} restored to defaults for all visitors.`,
+        });
+      } else {
+        setStatusMsg({
+          kind: 'warn',
+          text: `${label} reset locally only. Connect your admin Google account above to reset it for all visitors.`,
+        });
+      }
     } catch (err: unknown) {
       setStatusMsg({
         kind: 'err',
@@ -450,13 +519,13 @@ export const AdminPanelView: React.FC = () => {
       <div className="flex flex-wrap items-start justify-between gap-4">
         <div>
           <p className="font-mono text-[11px] tracking-[0.18em] text-emerald-400 mb-1">
-            ADMIN MODE LIVE · {activeOverrideCount} OVERRIDDEN SECTIONS
+            ADMIN MODE LIVE · {firestoreOverrideCount} GLOBAL / {activeOverrideCount} ACTIVE SECTIONS
           </p>
           <h1 className="font-display text-3xl font-bold tracking-tight">
             Background Content Studio
           </h1>
           <p className="text-sm mt-1" style={{ color: 'var(--text-secondary)' }}>
-            Edit every section of UR INVERSE. Changes persist on the server and update live across the portal.
+            Edit every section of UR INVERSE. When connected to Global Live Publishing, every save updates all visitors in real time.
           </p>
         </div>
 
@@ -487,6 +556,82 @@ export const AdminPanelView: React.FC = () => {
         </div>
       </div>
 
+      {/* Global Live Sync Connection Bar */}
+      <div
+        data-testid="admin-global-sync-bar"
+        className="rounded-2xl border px-4 py-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+        style={{
+          backgroundColor: isFirebaseAdmin
+            ? 'rgba(16, 185, 129, 0.08)'
+            : 'rgba(245, 158, 11, 0.08)',
+          borderColor: isFirebaseAdmin
+            ? 'rgba(16, 185, 129, 0.38)'
+            : 'rgba(245, 158, 11, 0.42)',
+        }}
+      >
+        <div className="flex items-start gap-3 min-w-0">
+          {isFirebaseAdmin ? (
+            <Cloud className="w-5 h-5 text-emerald-400 shrink-0 mt-0.5" />
+          ) : (
+            <CloudOff className="w-5 h-5 text-amber-300 shrink-0 mt-0.5" />
+          )}
+          <div className="min-w-0">
+            <p
+              className={`text-xs font-semibold ${isFirebaseAdmin ? 'text-emerald-300' : 'text-amber-200'}`}
+            >
+              {firebaseAuthChecking
+                ? 'Checking Global Live Publishing status...'
+                : isFirebaseAdmin
+                  ? `Global Live Publishing Connected${isCloudSyncLive ? ' · Real-Time Feed Active' : ''}`
+                  : 'Connect Admin Google Account to Publish to All Visitors'}
+            </p>
+            <p className="text-[11px] text-neutral-300 mt-0.5">
+              {isFirebaseAdmin
+                ? `Signed in as ${firebaseAdminEmail}. Every Save and Reset syncs immediately to Firestore for every visitor.`
+                : firebaseAdminSignedIn && firebaseAdminEmail
+                  ? `Signed in as ${firebaseAdminEmail}, which cannot publish globally. Switch to an authorized admin Google account.`
+                  : 'Your passkey unlocks editing. Connect your verified admin Google account once so changes publish globally instead of staying local.'}
+            </p>
+          </div>
+        </div>
+
+        <div className="flex items-center gap-2 shrink-0">
+          {isFirebaseAdmin ? (
+            <button
+              type="button"
+              onClick={() => void handleDisconnectCloud()}
+              disabled={cloudConnecting}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border text-xs font-medium text-neutral-200 cursor-pointer disabled:opacity-60"
+              style={{ borderColor: 'rgba(255,255,255,0.18)', backgroundColor: 'rgba(0,0,0,0.45)' }}
+            >
+              <LogOut className="w-3.5 h-3.5" />
+              <span>Disconnect</span>
+            </button>
+          ) : (
+            <button
+              type="button"
+              onClick={() => void handleConnectCloud()}
+              disabled={cloudConnecting}
+              data-testid="admin-connect-cloud-btn"
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl border text-xs font-semibold text-amber-200 cursor-pointer disabled:opacity-60 whitespace-nowrap"
+              style={{
+                borderColor: 'rgba(245, 158, 11, 0.55)',
+                backgroundColor: 'rgba(245, 158, 11, 0.16)',
+              }}
+            >
+              <Cloud className="w-3.5 h-3.5" />
+              <span>
+                {cloudConnecting
+                  ? 'Connecting...'
+                  : firebaseAdminSignedIn
+                    ? 'Switch Google Account'
+                    : 'Connect Google to Publish'}
+              </span>
+            </button>
+          )}
+        </div>
+      </div>
+
       {/* Status Toast */}
       {statusMsg && (
         <div
@@ -494,10 +639,23 @@ export const AdminPanelView: React.FC = () => {
           role="status"
           style={{
             backgroundColor:
-              statusMsg.kind === 'ok' ? 'rgba(16, 185, 129, 0.08)' : 'rgba(244, 63, 94, 0.08)',
+              statusMsg.kind === 'ok'
+                ? 'rgba(16, 185, 129, 0.08)'
+                : statusMsg.kind === 'warn'
+                  ? 'rgba(245, 158, 11, 0.08)'
+                  : 'rgba(244, 63, 94, 0.08)',
             borderColor:
-              statusMsg.kind === 'ok' ? 'rgba(16, 185, 129, 0.35)' : 'rgba(244, 63, 94, 0.35)',
-            color: statusMsg.kind === 'ok' ? '#34d399' : '#fb7185',
+              statusMsg.kind === 'ok'
+                ? 'rgba(16, 185, 129, 0.35)'
+                : statusMsg.kind === 'warn'
+                  ? 'rgba(245, 158, 11, 0.38)'
+                  : 'rgba(244, 63, 94, 0.35)',
+            color:
+              statusMsg.kind === 'ok'
+                ? '#34d399'
+                : statusMsg.kind === 'warn'
+                  ? '#fcd34d'
+                  : '#fb7185',
           }}
         >
           {statusMsg.kind === 'ok' ? (

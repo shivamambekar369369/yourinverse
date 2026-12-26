@@ -11,11 +11,11 @@ import {
 import { doc, getDoc, serverTimestamp, setDoc, updateDoc } from 'firebase/firestore';
 import {
   OperationType,
-  PRIMARY_ADMIN_EMAIL,
   auth,
   db,
   googleProvider,
   handleFirestoreError,
+  isPrimaryAdminEmail,
 } from '../firebase';
 import {
   type PublicUrUser,
@@ -43,7 +43,7 @@ function buildFallbackUser(firebaseUser: User, isAdmin = false): PublicUrUser {
 
 export async function checkIsFirebaseAdmin(firebaseUser: User | null): Promise<boolean> {
   if (!firebaseUser || !firebaseUser.emailVerified) return false;
-  if ((firebaseUser.email || '').toLowerCase() === PRIMARY_ADMIN_EMAIL) {
+  if (isPrimaryAdminEmail(firebaseUser.email)) {
     return true;
   }
   const path = `admins/${firebaseUser.uid}`;

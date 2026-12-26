@@ -1,6 +1,22 @@
-import React, { createContext, useCallback, useContext, useEffect, useMemo, useState } from 'react';
-import { collection, getDocs, limit, query } from 'firebase/firestore';
-import { db } from '../firebase';
+import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
+import { onAuthStateChanged } from 'firebase/auth';
+import {
+  collection,
+  deleteDoc,
+  doc,
+  limit,
+  onSnapshot,
+  query,
+  serverTimestamp,
+  setDoc,
+  writeBatch,
+} from 'firebase/firestore';
+import { OperationType, auth, db, handleFirestoreError } from '../firebase';
+import {
+  checkIsFirebaseAdmin,
+  logoutUrAccount,
+  signInWithGoogleAccount,
+} from '../services/urAuth';
 import type { CmsContent, CmsOverrides, CmsSectionKey } from '../types/academic';
 import {
   clearAdminSessionToken,
@@ -18,9 +34,13 @@ import {
 } from '../utils/adminPasskey';
 import {
   ALLOWED_CMS_SECTIONS,
+  MAX_FIRESTORE_SECTION_BYTES,
   decodeCmsSectionFromFirestore,
+  encodeCmsSectionForFirestore,
+  estimateCmsPayloadBytes,
   getDefaultCmsContent,
   mergeCmsContent,
+  validateCmsSectionUrls,
 } from '../utils/cmsContent';
 
 export interface AdminStatus {
@@ -31,20 +51,34 @@ export interface AdminStatus {
   checking: boolean;
 }
 
+export type SaveScope = 'global' | 'local';
+
+export interface SaveResult {
+  scope: SaveScope;
+}
+
 interface ContentContextValue {
   content: CmsContent;
   overrides: CmsOverrides;
+  firestoreOverrideCount: number;
   isLoadingContent: boolean;
+  isCloudSyncLive: boolean;
   adminToken: string | null;
   isAdminAuthenticated: boolean;
   adminStatus: AdminStatus;
+  firebaseAdminEmail: string | null;
+  firebaseAdminSignedIn: boolean;
+  isFirebaseAdmin: boolean;
+  firebaseAuthChecking: boolean;
+  connectFirebaseAdmin: () => Promise<void>;
+  disconnectFirebaseAdmin: () => Promise<void>;
   refreshContent: () => Promise<void>;
   refreshAdminStatus: (tokenOverride?: string | null) => Promise<AdminStatus>;
   adminSetup: (password: string) => Promise<void>;
   adminLogin: (password: string) => Promise<void>;
   adminLogout: () => Promise<void>;
-  saveSection: <K extends CmsSectionKey>(section: K, data: CmsContent[K]) => Promise<void>;
-  resetSection: (section?: CmsSectionKey) => Promise<void>;
+  saveSection: <K extends CmsSectionKey>(section: K, data: CmsContent[K]) => Promise<SaveResult>;
+  resetSection: (section?: CmsSectionKey) => Promise<SaveResult>;
 }
 
 const LOCAL_SESSION_TOKEN = '__local_browser_admin_session__';
@@ -73,9 +107,18 @@ async function parseJsonIfAvailable<T>(res: Response): Promise<T | null> {
   }
 }
 
+function omitKey(obj: CmsOverrides, key: CmsSectionKey): CmsOverrides {
+  const next: CmsOverrides = { ...obj };
+  delete next[key];
+  return next;
+}
+
 export const ContentProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
-  const [overrides, setOverrides] = useState<CmsOverrides>({});
+  const [firestoreOverrides, setFirestoreOverrides] = useState<CmsOverrides>({});
+  const [localDraftOverrides, setLocalDraftOverrides] = useState<CmsOverrides>({});
+  const [isCloudSyncLive, setIsCloudSyncLive] = useState(false);
   const [isLoadingContent, setIsLoadingContent] = useState(true);
+
   const [adminToken, setAdminToken] = useState<string | null>(() => loadAdminSessionToken());
   const [backendStatus, setBackendStatus] = useState<AdminStatus>({
     envConfigured: false,
@@ -85,49 +128,116 @@ export const ContentProvider: React.FC<{ children: React.ReactNode }> = ({ child
     checking: true,
   });
 
-  const refreshContent = useCallback(async () => {
-    const mergedOverrides: CmsOverrides = {};
+  const [firebaseAdminEmail, setFirebaseAdminEmail] = useState<string | null>(null);
+  const [firebaseAdminSignedIn, setFirebaseAdminSignedIn] = useState(false);
+  const [isFirebaseAdmin, setIsFirebaseAdmin] = useState(false);
+  const [firebaseAuthChecking, setFirebaseAuthChecking] = useState(true);
 
-    // 1. Load optional baseline CMS overrides from Firestore (/cmsSections)
-    try {
-      const cmsQuery = query(collection(db, 'cmsSections'), limit(25));
-      const snapshot = await getDocs(cmsQuery);
-      snapshot.forEach((docSnap) => {
-        const key = docSnap.id;
-        if (!ALLOWED_CMS_SECTIONS.has(key)) return;
-        const typedKey = key as CmsSectionKey;
-        const payload = docSnap.data() as { data?: unknown };
-        const decoded = decodeCmsSectionFromFirestore(typedKey, payload?.data);
-        if (decoded !== undefined) {
-          (mergedOverrides as Record<string, unknown>)[typedKey] = decoded;
-        }
-      });
-    } catch {
-      // Keep bundled defaults if Firestore is unreachable
-    }
+  const isCloudLiveRef = useRef(false);
+  isCloudLiveRef.current = isCloudSyncLive;
 
-    // 2. Merge Express CMS overrides or browser fallback overrides on top
+  const loadFallbackOverrides = useCallback(async () => {
     let loadedFromServer = false;
     try {
       const res = await fetch('/api/content', { cache: 'no-store' });
       if (res.ok) {
         const json = await parseJsonIfAvailable<{ overrides?: CmsOverrides }>(res);
         if (json?.overrides && typeof json.overrides === 'object') {
-          Object.assign(mergedOverrides, json.overrides);
+          setLocalDraftOverrides(json.overrides);
           loadedFromServer = true;
         }
       }
     } catch {
-      // Fall back to local static-deploy overrides below
+      // Fall back to local browser overrides only when offline / static deploy
     }
 
     if (!loadedFromServer) {
-      Object.assign(mergedOverrides, loadLocalCmsOverrides());
+      setLocalDraftOverrides(loadLocalCmsOverrides());
     }
-
-    setOverrides(mergedOverrides);
     setIsLoadingContent(false);
   }, []);
+
+  // Real-time global Firestore listener so every saved admin change updates all visitors instantly
+  useEffect(() => {
+    const cmsPath = 'cmsSections';
+    const cmsQuery = query(collection(db, cmsPath), limit(25));
+    const unsubscribe = onSnapshot(
+      cmsQuery,
+      (snapshot) => {
+        const nextFirestore: CmsOverrides = {};
+        snapshot.forEach((docSnap) => {
+          const key = docSnap.id;
+          if (!ALLOWED_CMS_SECTIONS.has(key)) return;
+          const typedKey = key as CmsSectionKey;
+          const payload = docSnap.data() as { data?: unknown };
+          const decoded = decodeCmsSectionFromFirestore(typedKey, payload?.data);
+          if (decoded !== undefined) {
+            (nextFirestore as Record<string, unknown>)[typedKey] = decoded;
+          }
+        });
+        setFirestoreOverrides(nextFirestore);
+        setIsCloudSyncLive(true);
+        setIsLoadingContent(false);
+      },
+      (error) => {
+        console.error(
+          'Firestore Error: ',
+          JSON.stringify({
+            error: error instanceof Error ? error.message : String(error),
+            operationType: OperationType.LIST,
+            path: cmsPath,
+            authInfo: {
+              userId: auth.currentUser?.uid,
+              email: auth.currentUser?.email,
+              emailVerified: auth.currentUser?.emailVerified,
+              isAnonymous: auth.currentUser?.isAnonymous,
+              tenantId: auth.currentUser?.tenantId,
+            },
+          })
+        );
+        setIsCloudSyncLive(false);
+        void loadFallbackOverrides();
+      }
+    );
+    return unsubscribe;
+  }, [loadFallbackOverrides]);
+
+  // Subscribe to Firebase Auth so verified admin Google accounts can publish directly to Firestore
+  useEffect(() => {
+    let active = true;
+    const unsubscribe = onAuthStateChanged(auth, async (rawUser) => {
+      if (!active) return;
+      if (!rawUser) {
+        setFirebaseAdminEmail(null);
+        setFirebaseAdminSignedIn(false);
+        setIsFirebaseAdmin(false);
+        setFirebaseAuthChecking(false);
+        return;
+      }
+      setFirebaseAdminEmail(rawUser.email || null);
+      setFirebaseAdminSignedIn(true);
+      try {
+        const allowed = await checkIsFirebaseAdmin(rawUser);
+        if (!active) return;
+        setIsFirebaseAdmin(allowed);
+      } catch {
+        if (!active) return;
+        setIsFirebaseAdmin(false);
+      } finally {
+        if (active) setFirebaseAuthChecking(false);
+      }
+    });
+    return () => {
+      active = false;
+      unsubscribe();
+    };
+  }, []);
+
+  const refreshContent = useCallback(async () => {
+    if (!isCloudLiveRef.current) {
+      await loadFallbackOverrides();
+    }
+  }, [loadFallbackOverrides]);
 
   const refreshAdminStatus = useCallback(
     async (tokenOverride?: string | null): Promise<AdminStatus> => {
@@ -163,10 +273,9 @@ export const ContentProvider: React.FC<{ children: React.ReactNode }> = ({ child
           }
         }
       } catch {
-        // Server admin API unavailable (e.g., static / Vercel / CDN deploy)
+        // Server admin API unavailable (static / CDN deploy)
       }
 
-      // Static deployment fallback status (local browser vault / VITE_ADMIN_PASSWORD)
       const localRecord = loadLocalAdminAuth();
       const vitePass = getViteEnvAdminPassword();
       const localAuthed = tok === LOCAL_SESSION_TOKEN && Boolean(localRecord || vitePass);
@@ -188,65 +297,79 @@ export const ContentProvider: React.FC<{ children: React.ReactNode }> = ({ child
   );
 
   useEffect(() => {
-    void refreshContent();
     void refreshAdminStatus();
-  }, [refreshContent, refreshAdminStatus]);
+  }, [refreshAdminStatus]);
 
-  const adminSetup = useCallback(
-    async (password: string) => {
-      const parsed = validatePasskeyFormat(password);
-      if (!parsed.ok) {
-        throw new Error(parsed.error);
-      }
+  const connectFirebaseAdmin = useCallback(async () => {
+    const profile = await signInWithGoogleAccount();
+    setFirebaseAdminEmail(profile.email || null);
+    setFirebaseAdminSignedIn(true);
+    setIsFirebaseAdmin(Boolean(profile.isAdmin));
+    setFirebaseAuthChecking(false);
+    if (!profile.isAdmin) {
+      throw new Error(
+        `Signed in as ${profile.email || 'this account'}, which is not listed as a global admin. Please switch to an authorized admin Google account.`
+      );
+    }
+  }, []);
 
-      // Try live backend API first
-      try {
-        const res = await fetch('/api/admin/setup', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ password: parsed.value }),
-        });
-        const json = await parseJsonIfAvailable<{ token?: string; error?: string }>(res);
-        if (json) {
-          if (!res.ok || !json.token) {
-            throw new Error(json.error || 'Could not initialize admin passkey.');
-          }
-          saveAdminSessionToken(json.token);
-          setAdminToken(json.token);
-          setBackendStatus({
-            envConfigured: false,
-            claimed: true,
-            authenticated: true,
-            backendAvailable: true,
-            checking: false,
-          });
-          return;
-        }
-      } catch (err) {
-        if (err instanceof Error && err.message && !/fetch|network|json/i.test(err.message)) {
-          throw err;
-        }
-      }
+  const disconnectFirebaseAdmin = useCallback(async () => {
+    await logoutUrAccount();
+    setFirebaseAdminEmail(null);
+    setFirebaseAdminSignedIn(false);
+    setIsFirebaseAdmin(false);
+  }, []);
 
-      // Static/serverless deploy fallback: create local salted passkey record
-      const existingLocal = loadLocalAdminAuth();
-      if (existingLocal || getViteEnvAdminPassword().length > 0) {
-        throw new Error('Admin passkey is already configured. Please enter it to unlock.');
-      }
-      const record = await hashLocalPasskey(parsed.value);
-      saveLocalAdminAuth(record);
-      saveAdminSessionToken(LOCAL_SESSION_TOKEN);
-      setAdminToken(LOCAL_SESSION_TOKEN);
-      setBackendStatus({
-        envConfigured: false,
-        claimed: true,
-        authenticated: true,
-        backendAvailable: false,
-        checking: false,
+  const adminSetup = useCallback(async (password: string) => {
+    const parsed = validatePasskeyFormat(password);
+    if (!parsed.ok) {
+      throw new Error(parsed.error);
+    }
+
+    try {
+      const res = await fetch('/api/admin/setup', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ password: parsed.value }),
       });
-    },
-    []
-  );
+      const json = await parseJsonIfAvailable<{ token?: string; error?: string }>(res);
+      if (json) {
+        if (!res.ok || !json.token) {
+          throw new Error(json.error || 'Could not initialize admin passkey.');
+        }
+        saveAdminSessionToken(json.token);
+        setAdminToken(json.token);
+        setBackendStatus({
+          envConfigured: false,
+          claimed: true,
+          authenticated: true,
+          backendAvailable: true,
+          checking: false,
+        });
+        return;
+      }
+    } catch (err) {
+      if (err instanceof Error && err.message && !/fetch|network|json/i.test(err.message)) {
+        throw err;
+      }
+    }
+
+    const existingLocal = loadLocalAdminAuth();
+    if (existingLocal || getViteEnvAdminPassword().length > 0) {
+      throw new Error('Admin passkey is already configured. Please enter it to unlock.');
+    }
+    const record = await hashLocalPasskey(parsed.value);
+    saveLocalAdminAuth(record);
+    saveAdminSessionToken(LOCAL_SESSION_TOKEN);
+    setAdminToken(LOCAL_SESSION_TOKEN);
+    setBackendStatus({
+      envConfigured: false,
+      claimed: true,
+      authenticated: true,
+      backendAvailable: false,
+      checking: false,
+    });
+  }, []);
 
   const adminLogin = useCallback(async (password: string) => {
     const rawPass = typeof password === 'string' ? password : '';
@@ -254,7 +377,6 @@ export const ContentProvider: React.FC<{ children: React.ReactNode }> = ({ child
       throw new Error('Please enter your admin passkey.');
     }
 
-    // Try live backend API first
     let sawServerJsonResponse = false;
     try {
       const res = await fetch('/api/admin/login', {
@@ -284,7 +406,6 @@ export const ContentProvider: React.FC<{ children: React.ReactNode }> = ({ child
       }
     }
 
-    // Static/serverless deploy fallback: check VITE_ADMIN_PASSWORD or local browser passkey vault
     const vitePass = getViteEnvAdminPassword();
     if (vitePass.length > 0) {
       if (!constantTimeEqualStrings(rawPass, vitePass)) {
@@ -343,16 +464,53 @@ export const ContentProvider: React.FC<{ children: React.ReactNode }> = ({ child
   const isAdminAuthenticated = Boolean(adminToken);
 
   const saveSection = useCallback(
-    async <K extends CmsSectionKey>(section: K, data: CmsContent[K]) => {
+    async <K extends CmsSectionKey>(section: K, data: CmsContent[K]): Promise<SaveResult> => {
       if (!adminToken) {
         throw new Error('Admin passkey authentication required.');
       }
+      if (!ALLOWED_CMS_SECTIONS.has(section)) {
+        throw new Error('Invalid content section key.');
+      }
+      if (!validateCmsSectionUrls(data)) {
+        throw new Error('Invalid URL scheme detected. Only http://, https://, or # links are allowed.');
+      }
 
+      // 1. Primary path: publish directly to Firestore so EVERY visitor sees it in real time
+      if (isFirebaseAdmin && auth.currentUser) {
+        const encoded = encodeCmsSectionForFirestore(section, data);
+        const bytes = estimateCmsPayloadBytes(encoded);
+        if (bytes > MAX_FIRESTORE_SECTION_BYTES) {
+          throw new Error(
+            `This section is ${(bytes / 1024).toFixed(0)} KB, which exceeds the 950 KB live cloud limit.`
+          );
+        }
+        const docPath = `cmsSections/${section}`;
+        try {
+          await setDoc(doc(db, 'cmsSections', section), {
+            sectionKey: section,
+            data: encoded,
+            updatedByUid: auth.currentUser.uid,
+            updatedAt: serverTimestamp(),
+          });
+        } catch (error) {
+          handleFirestoreError(error, OperationType.WRITE, docPath);
+        }
+
+        // Remove any local draft shadow for this section so global Firestore stays authoritative
+        setLocalDraftOverrides((prev) => omitKey(prev, section));
+        const localSaved = loadLocalCmsOverrides();
+        if (section in localSaved) {
+          saveLocalCmsOverrides(omitKey(localSaved, section));
+        }
+        return { scope: 'global' };
+      }
+
+      // 2. Fallback when admin Google account is not connected yet (local/container only)
       if (adminToken === LOCAL_SESSION_TOKEN) {
-        const nextOverrides: CmsOverrides = { ...overrides, [section]: data };
+        const nextOverrides: CmsOverrides = { ...localDraftOverrides, [section]: data };
         saveLocalCmsOverrides(nextOverrides);
-        setOverrides(nextOverrides);
-        return;
+        setLocalDraftOverrides(nextOverrides);
+        return { scope: 'local' };
       }
 
       const res = await fetch('/api/admin/content', {
@@ -372,28 +530,64 @@ export const ContentProvider: React.FC<{ children: React.ReactNode }> = ({ child
       if (!res.ok || !json?.overrides) {
         throw new Error(json?.error || 'Failed to save changes.');
       }
-      setOverrides(json.overrides);
+      setLocalDraftOverrides(json.overrides);
+      return { scope: 'local' };
     },
-    [adminToken, overrides]
+    [adminToken, isFirebaseAdmin, localDraftOverrides]
   );
 
   const resetSection = useCallback(
-    async (section?: CmsSectionKey) => {
+    async (section?: CmsSectionKey): Promise<SaveResult> => {
       if (!adminToken) {
         throw new Error('Admin passkey authentication required.');
       }
 
+      // 1. Primary path: remove override document(s) from Firestore so defaults return for EVERYONE
+      if (isFirebaseAdmin && auth.currentUser) {
+        if (section) {
+          const docPath = `cmsSections/${section}`;
+          try {
+            await deleteDoc(doc(db, 'cmsSections', section));
+          } catch (error) {
+            handleFirestoreError(error, OperationType.DELETE, docPath);
+          }
+          setLocalDraftOverrides((prev) => omitKey(prev, section));
+          const localSaved = loadLocalCmsOverrides();
+          if (section in localSaved) {
+            saveLocalCmsOverrides(omitKey(localSaved, section));
+          }
+        } else {
+          const keysToDelete = Object.keys(firestoreOverrides).filter((k) =>
+            ALLOWED_CMS_SECTIONS.has(k)
+          );
+          if (keysToDelete.length > 0) {
+            const batch = writeBatch(db);
+            for (const key of keysToDelete) {
+              batch.delete(doc(db, 'cmsSections', key));
+            }
+            try {
+              await batch.commit();
+            } catch (error) {
+              handleFirestoreError(error, OperationType.DELETE, 'cmsSections');
+            }
+          }
+          clearLocalCmsOverrides();
+          setLocalDraftOverrides({});
+        }
+        return { scope: 'global' };
+      }
+
+      // 2. Fallback when admin Google account is not connected yet
       if (adminToken === LOCAL_SESSION_TOKEN) {
         if (section) {
-          const nextOverrides: CmsOverrides = { ...overrides };
-          delete nextOverrides[section];
+          const nextOverrides = omitKey(localDraftOverrides, section);
           saveLocalCmsOverrides(nextOverrides);
-          setOverrides(nextOverrides);
+          setLocalDraftOverrides(nextOverrides);
         } else {
           clearLocalCmsOverrides();
-          setOverrides({});
+          setLocalDraftOverrides({});
         }
-        return;
+        return { scope: 'local' };
       }
 
       const res = await fetch('/api/admin/content/reset', {
@@ -413,9 +607,25 @@ export const ContentProvider: React.FC<{ children: React.ReactNode }> = ({ child
       if (!res.ok || !json?.overrides) {
         throw new Error(json?.error || 'Failed to reset changes.');
       }
-      setOverrides(json.overrides);
+      setLocalDraftOverrides(json.overrides);
+      return { scope: 'local' };
     },
-    [adminToken, overrides]
+    [adminToken, firestoreOverrides, isFirebaseAdmin, localDraftOverrides]
+  );
+
+  // Firestore overrides are the authoritative global source of truth for all visitors;
+  // local draft overrides only layer on top for unsynced local previews inside the admin's own browser.
+  const overrides = useMemo<CmsOverrides>(
+    () => ({
+      ...firestoreOverrides,
+      ...localDraftOverrides,
+    }),
+    [firestoreOverrides, localDraftOverrides]
+  );
+
+  const firestoreOverrideCount = useMemo(
+    () => Object.keys(firestoreOverrides).length,
+    [firestoreOverrides]
   );
 
   const adminStatus = useMemo<AdminStatus>(
@@ -435,10 +645,18 @@ export const ContentProvider: React.FC<{ children: React.ReactNode }> = ({ child
     () => ({
       content,
       overrides,
+      firestoreOverrideCount,
       isLoadingContent,
+      isCloudSyncLive,
       adminToken,
       isAdminAuthenticated,
       adminStatus,
+      firebaseAdminEmail,
+      firebaseAdminSignedIn,
+      isFirebaseAdmin,
+      firebaseAuthChecking,
+      connectFirebaseAdmin,
+      disconnectFirebaseAdmin,
       refreshContent,
       refreshAdminStatus,
       adminSetup,
@@ -450,10 +668,18 @@ export const ContentProvider: React.FC<{ children: React.ReactNode }> = ({ child
     [
       content,
       overrides,
+      firestoreOverrideCount,
       isLoadingContent,
+      isCloudSyncLive,
       adminToken,
       isAdminAuthenticated,
       adminStatus,
+      firebaseAdminEmail,
+      firebaseAdminSignedIn,
+      isFirebaseAdmin,
+      firebaseAuthChecking,
+      connectFirebaseAdmin,
+      disconnectFirebaseAdmin,
       refreshContent,
       refreshAdminStatus,
       adminSetup,
@@ -473,7 +699,9 @@ export function useContent(): ContentContextValue {
     return {
       content: getDefaultCmsContent(),
       overrides: {},
+      firestoreOverrideCount: 0,
       isLoadingContent: false,
+      isCloudSyncLive: false,
       adminToken: null,
       isAdminAuthenticated: false,
       adminStatus: {
@@ -483,6 +711,12 @@ export function useContent(): ContentContextValue {
         backendAvailable: false,
         checking: false,
       },
+      firebaseAdminEmail: null,
+      firebaseAdminSignedIn: false,
+      isFirebaseAdmin: false,
+      firebaseAuthChecking: false,
+      connectFirebaseAdmin: async () => {},
+      disconnectFirebaseAdmin: async () => {},
       refreshContent: async () => {},
       refreshAdminStatus: async () => ({
         envConfigured: false,
@@ -494,8 +728,8 @@ export function useContent(): ContentContextValue {
       adminSetup: async () => {},
       adminLogin: async () => {},
       adminLogout: async () => {},
-      saveSection: async () => {},
-      resetSection: async () => {},
+      saveSection: async () => ({ scope: 'local' }),
+      resetSection: async () => ({ scope: 'local' }),
     };
   }
   return ctx;
